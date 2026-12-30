@@ -10,18 +10,27 @@ oemof-thermal/tests/constraint_tests.py
 SPDX-License-Identifier: MIT
 """
 
+import io
 import logging
+import math
 import os
 import re
 
 import oemof.solph as solph
 import pandas as pd
+import pytest
 from oemof.solph import helpers
 from pyomo.repn.tests.lp_diff import lp_diff
 
 from oemof.thermal import facades
 
 logging.disable(logging.INFO)
+
+_LP_NUMBER_RE = re.compile(
+    r"(?:(?<=^)|(?<=\s))"
+    r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
+    r"(?=$|\s)"
+)
 
 
 def chop_trailing_whitespace(lines):
@@ -54,7 +63,27 @@ def normalize_to_positive_results(lines):
     return lines
 
 
-def compare_lp_files(lp_file_1, lp_file_2):
+def _parse_lp_line(line):
+    """Split an LP line into its non-numeric template and float tokens."""
+    parts = _LP_NUMBER_RE.split(line.strip())
+    skeleton = tuple(parts[0::2])
+    numbers = tuple(float(token) for token in parts[1::2])
+    return skeleton, numbers
+
+
+def _lp_lines_match(exp_line, gen_line, rel_tol=1e-6, abs_tol=1e-9):
+    """Check whether two LP lines match structurally and within tolerance."""
+    exp_skeleton, exp_nums = _parse_lp_line(exp_line)
+    gen_skeleton, gen_nums = _parse_lp_line(gen_line)
+    if exp_skeleton != gen_skeleton:
+        return False
+    return all(
+        math.isclose(exp_val, gen_val, rel_tol=rel_tol, abs_tol=abs_tol)
+        for exp_val, gen_val in zip(exp_nums, gen_nums)
+    )
+
+
+def compare_lp_files(lp_file_1, lp_file_2, rel_tol=1e-6, abs_tol=1e-9):
     r"""Compare lp-files to check constraints generated within solph."""
     exp = lp_file_1.read()
     gen = lp_file_2.read()
@@ -64,15 +93,107 @@ def compare_lp_files(lp_file_1, lp_file_2):
     exp_diff, gen_diff = lp_diff(exp, gen)
 
     # sometimes, 0.0 is printed, sometimes 0, harmonise that
-    exp_diff = [line + " ".replace(" 0.0 ", " 0 ") for line in exp_diff]
-    gen_diff = [line + " ".replace(" 0.0 ", " 0 ") for line in gen_diff]
+    exp_diff = [
+        (line + " ").replace(" 0.0 ", " 0 ").rstrip() for line in exp_diff
+    ]
+    gen_diff = [
+        (line + " ").replace(" 0.0 ", " 0 ").rstrip() for line in gen_diff
+    ]
 
     assert len(exp_diff) == len(gen_diff)
 
     # Created the LP files do not have a reproducible
-    # order of the lines. Thus, we sort the lines.
-    for exp, gen in zip(sorted(exp_diff), sorted(gen_diff)):
-        assert exp == gen, "Failed matching expected with generated lp file."
+    # order of the lines. Thus, we sort the lines by structural template
+    # and numeric values so minor rounding differences do not swap order.
+    exp_sorted = sorted(exp_diff, key=_parse_lp_line)
+    gen_sorted = sorted(gen_diff, key=_parse_lp_line)
+    for exp_line, gen_line in zip(exp_sorted, gen_sorted):
+        assert _lp_lines_match(
+            exp_line, gen_line, rel_tol=rel_tol, abs_tol=abs_tol
+        ), (
+            "Failed matching expected with generated lp file:\n"
+            f"  expected:  {exp_line}\n"
+            f"  generated: {gen_line}"
+        )
+
+
+def test_compare_lp_files_tolerates_rounding_differences():
+    lp_expected = (
+        "\\* Source Pyomo model name=Model *\\\n\n"
+        "min\nobjective:\n+0 ONE_VAR_CONSTANT\n\n"
+        "s.t.\n\n"
+        "c_e_rel(bus_0)_:\n"
+        "+0.8 flow(solar_collector_bus_heat_0)\n"
+        "-0.04000000000000001 flow(bus_el_0)\n"
+        "= -0.028863382504856223\n\n"
+        "bounds\n"
+        "   0 <= flow(solar_collector_bus_heat_0) <= 0.0\n"
+        "   0 <= flow(bus_el_0) <= 14566.653922252568\n"
+        "   0 <= flow(bus_el_1) <= +inf\n"
+        "end\n"
+    )
+    lp_generated = (
+        "\\* Source Pyomo model name=Model *\\\n\n"
+        "min\nobjective:\n+0.0 ONE_VAR_CONSTANT\n\n"
+        "s.t.\n\n"
+        "c_e_rel(bus_0)_:\n"
+        "-0.04 flow(bus_el_0)\n"
+        "+0.8000000000000002 flow(solar_collector_bus_heat_0)\n"
+        "= -0.02886338250485623\n\n"
+        "bounds\n"
+        "   0 <= flow(solar_collector_bus_heat_0) <= -0.0\n"
+        "   0 <= flow(bus_el_0) <= 14566.65392225257\n"
+        "   0 <= flow(bus_el_1) <= +inf\n"
+        "end\n"
+    )
+    compare_lp_files(io.StringIO(lp_expected), io.StringIO(lp_generated))
+
+
+def test_compare_lp_files_handles_scientific_notation_and_sort_order():
+    lp_expected = (
+        "min\nobjective:\n+1e-05 x_0\n+0.1000000000000001 a_var\n"
+        "+0.1000000000000000 b_var\nend\n"
+    )
+    lp_generated = (
+        "min\nobjective:\n+0.00001 x_0\n+0.1000000000000000 a_var\n"
+        "+0.1000000000000001 b_var\nend\n"
+    )
+    compare_lp_files(io.StringIO(lp_expected), io.StringIO(lp_generated))
+
+
+@pytest.mark.parametrize(
+    "lp_expected, lp_generated",
+    [
+        # Significant coefficient change
+        (
+            "min\nobjective:\n+0.95 x_0\nend\n",
+            "min\nobjective:\n+0.94 x_0\nend\n",
+        ),
+        # Sign flip
+        (
+            "min\nobjective:\n+1 x_0\nend\n",
+            "min\nobjective:\n-1 x_0\nend\n",
+        ),
+        # Variable index change (digits inside identifiers must match exactly)
+        (
+            "min\nobjective:\n+1 flow(bus_0)\nend\n",
+            "min\nobjective:\n+1 flow(bus_1)\nend\n",
+        ),
+        # Infinity bound sign change
+        (
+            "bounds\n   0 <= x_0 <= +inf\nend\n",
+            "bounds\n   0 <= x_0 <= -inf\nend\n",
+        ),
+        # Line count mismatch
+        (
+            "min\nobjective:\n+1 x_0\n+2 x_1\nend\n",
+            "min\nobjective:\n+1 x_0\nend\n",
+        ),
+    ],
+)
+def test_compare_lp_files_rejects_real_differences(lp_expected, lp_generated):
+    with pytest.raises(AssertionError):
+        compare_lp_files(io.StringIO(lp_expected), io.StringIO(lp_generated))
 
 
 class TestConstraints:
